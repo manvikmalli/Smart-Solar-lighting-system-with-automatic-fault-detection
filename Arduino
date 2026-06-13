@@ -1,0 +1,302 @@
+// =====================================================================
+//   RENEWABLE ENERGY STREET LIGHT WITH FAULT DETECTION SYSTEM
+//   Platform  : ESP32
+//   IDE       : Arduino IDE
+//   Libraries : Blynk, WiFi, LiquidCrystal_I2C, ACS712 (via analogRead)
+// =====================================================================
+//  PASTE YOUR BLYNK CREDENTIALS BELOW (copy from blynk.cloud template)
+// =====================================================================
+
+#define BLYNK_TEMPLATE_ID    "TMPL3lOt7uecq"       
+#define BLYNK_TEMPLATE_NAME  "Fault Detection System"
+#define BLYNK_AUTH_TOKEN     "TQ8jIqRroGbBidScRVPdq38XDLNssiY5" 
+
+// =====================================================================
+//  LIBRARIES
+// =====================================================================
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// =====================================================================
+//  YOUR WIFI CREDENTIALS
+// =====================================================================
+char ssid[] = "WiFiName";      
+char pass[] = "WiFiPassword";  
+
+// =====================================================================
+//  PIN DEFINITIONS
+// =====================================================================
+#define LDR_PIN         34    // LDR sensor analog input
+#define VOLTAGE_PIN     35    // Battery voltage sensor analog input
+#define CURRENT_PIN     32    // ACS712 current sensor analog input
+#define PANEL_PIN       33    // Solar panel voltage sensor analog input
+#define LED_PIN         26    // LED street light control output
+#define BUZZER_PIN      27    // Buzzer for audible fault alert
+
+// =====================================================================
+//  BLYNK VIRTUAL PINS (must match what you set in Blynk dashboard)
+// =====================================================================
+#define VPIN_BATTERY    V1    // Battery voltage gauge
+#define VPIN_CURRENT    V2    // LED current display
+#define VPIN_PANEL      V3    // Solar panel chart
+#define VPIN_LED_STATUS V4    // LED ON/OFF indicator
+#define VPIN_OVERRIDE   V5    // Manual override switch
+
+// =====================================================================
+//  THRESHOLD VALUES (adjust based on your hardware)
+// =====================================================================
+#define LDR_DARK_THRESHOLD      1500  // Below this = dark, turn LED ON
+#define BATTERY_LOW_VOLTAGE     11.0  // Below this = low battery fault
+#define LED_FAULT_CURRENT       0.1   // Below this when ON = LED fault (Amps)
+#define PANEL_LOW_VOLTAGE       5.0   // Below this during day = panel fault
+#define SEND_INTERVAL           5000  // Send data to Blynk every 5 seconds
+
+// =====================================================================
+//  GLOBAL VARIABLES
+// =====================================================================
+LiquidCrystal_I2C lcd(0x27, 16, 2); // LCD address 0x27, 16 cols, 2 rows
+
+bool ledIsON          = false;  // Tracks if LED is currently ON
+bool manualOverride   = false;  // Tracks if manual override is active
+bool manualState      = false;  // Stores manual override ON/OFF state
+
+bool batteryFaultSent = false;  // Prevents repeated notifications
+bool ledFaultSent     = false;
+bool panelFaultSent   = false;
+
+BlynkTimer timer;               // Blynk timer for scheduled tasks
+
+// =====================================================================
+//  SETUP — runs once when ESP32 powers on
+// =====================================================================
+void setup() {
+  Serial.begin(115200);
+
+  // Pin modes
+  pinMode(LED_PIN,    OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(LED_PIN,    LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // LCD init
+  Wire.begin(21, 22); // SDA = GPIO21, SCL = GPIO22 on ESP32
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Solar St. Light");
+  lcd.setCursor(0, 1);
+  lcd.print("Initializing...");
+  delay(2000);
+  lcd.clear();
+
+  // Connect to Blynk (handles Wi-Fi connection internally)
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
+  lcd.setCursor(0, 0);
+  lcd.print("Blynk Connected");
+  delay(1500);
+  lcd.clear();
+
+  // Schedule sensor reading + Blynk update every 5 seconds
+  timer.setInterval(SEND_INTERVAL, sendSensorData);
+
+  Serial.println("System Ready.");
+}
+
+// =====================================================================
+//  LOOP — runs continuously after setup
+// =====================================================================
+void loop() {
+  Blynk.run();   // Keeps Blynk connection alive
+  timer.run();   // Runs the scheduled sendSensorData function
+}
+
+// =====================================================================
+//  READ BATTERY VOLTAGE
+//  Voltage divider: R1=30kΩ, R2=7.5kΩ connected to battery terminals
+//  Formula scales 0–4095 ADC reading back to actual voltage
+// =====================================================================
+float readBatteryVoltage() {
+  int raw = analogRead(VOLTAGE_PIN);
+  float voltage = (raw / 4095.0) * 3.3;       // ESP32 ADC: 0–3.3V
+  float actualVoltage = voltage * (30.0 + 7.5) / 7.5; // Scale back up
+  return actualVoltage;
+}
+
+// =====================================================================
+//  READ LED CURRENT via ACS712
+//  ACS712 5A version: sensitivity = 185mV/A, midpoint = 2.5V (VCC/2)
+// =====================================================================
+float readLEDCurrent() {
+  int raw = analogRead(CURRENT_PIN);
+  float voltage = (raw / 4095.0) * 3.3;
+  float current = abs((voltage - 1.65) / 0.185); // 1.65V = midpoint at 3.3V
+  return current;
+}
+
+// =====================================================================
+//  READ SOLAR PANEL VOLTAGE
+//  Same voltage divider circuit as battery voltage
+// =====================================================================
+float readPanelVoltage() {
+  int raw = analogRead(PANEL_PIN);
+  float voltage = (raw / 4095.0) * 3.3;
+  float actualVoltage = voltage * (30.0 + 7.5) / 7.5;
+  return actualVoltage;
+}
+
+// =====================================================================
+//  READ LDR
+//  Higher value = darker, Lower value = brighter
+// =====================================================================
+int readLDR() {
+  return analogRead(LDR_PIN);
+}
+
+// =====================================================================
+//  BLYNK — Read Manual Override Switch (V5) from dashboard
+//  This runs automatically whenever the switch on dashboard is toggled
+// =====================================================================
+BLYNK_WRITE(VPIN_OVERRIDE) {
+  int switchValue = param.asInt();
+  if (switchValue == 1) {
+    manualOverride = true;
+    manualState    = true;
+    Serial.println("Manual Override: LED ON");
+  } else {
+    manualOverride = false;
+    manualState    = false;
+    Serial.println("Manual Override: OFF — returning to auto mode");
+  }
+}
+
+// =====================================================================
+//  CONTROL LED (Auto + Manual Override)
+// =====================================================================
+void controlLED(float batteryVoltage) {
+  int ldrValue = readLDR();
+
+  if (manualOverride) {
+    // Manual override from Blynk dashboard takes priority
+    ledIsON = manualState;
+  } else {
+    // Automatic mode: turn ON if dark AND battery is not critically low
+    if (ldrValue < LDR_DARK_THRESHOLD && batteryVoltage > BATTERY_LOW_VOLTAGE) {
+      ledIsON = true;
+    } else {
+      ledIsON = false;
+    }
+  }
+
+  digitalWrite(LED_PIN, ledIsON ? HIGH : LOW);
+  Blynk.virtualWrite(VPIN_LED_STATUS, ledIsON ? 1 : 0);
+}
+
+// =====================================================================
+//  FAULT DETECTION
+// =====================================================================
+void checkFaults(float batteryVoltage, float ledCurrent, float panelVoltage) {
+  bool anyFault = false;
+
+  // --- Fault 1: Low Battery ---
+  if (batteryVoltage < BATTERY_LOW_VOLTAGE) {
+    anyFault = true;
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("!! FAULT !!");
+    lcd.setCursor(0, 1);
+    lcd.print("Low Battery");
+
+    if (!batteryFaultSent) {
+      Blynk.logEvent("low_battery", "Battery voltage critically low!");
+      batteryFaultSent = true;
+      Serial.println("FAULT: Low Battery");
+    }
+  } else {
+    batteryFaultSent = false; // Reset when fault clears
+  }
+
+  // --- Fault 2: LED Failure ---
+  if (ledIsON && ledCurrent < LED_FAULT_CURRENT) {
+    anyFault = true;
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("!! FAULT !!");
+    lcd.setCursor(0, 1);
+    lcd.print("LED Failure");
+
+    if (!ledFaultSent) {
+      Blynk.logEvent("led_fault", "LED failure or wire disconnection detected!");
+      ledFaultSent = true;
+      Serial.println("FAULT: LED Failure");
+    }
+  } else {
+    ledFaultSent = false;
+  }
+
+  // --- Fault 3: Solar Panel Fault (only check during daytime) ---
+  int ldrValue = readLDR();
+  bool isDaytime = (ldrValue >= LDR_DARK_THRESHOLD);
+
+  if (isDaytime && panelVoltage < PANEL_LOW_VOLTAGE) {
+    anyFault = true;
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("!! FAULT !!");
+    lcd.setCursor(0, 1);
+    lcd.print("Panel Error");
+
+    if (!panelFaultSent) {
+      Blynk.logEvent("panel_fault", "Solar panel output abnormally low!");
+      panelFaultSent = true;
+      Serial.println("FAULT: Panel Fault");
+    }
+  } else {
+    panelFaultSent = false;
+  }
+
+  // --- Buzzer: beep if any fault active ---
+  if (anyFault) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(200);
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+
+  // --- Show normal status on LCD if no fault ---
+  if (!anyFault) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Status: Normal");
+    lcd.setCursor(0, 1);
+    lcd.print(ledIsON ? "Light: ON " : "Light: OFF");
+  }
+}
+
+// =====================================================================
+//  SEND ALL SENSOR DATA TO BLYNK (runs every 5 seconds via timer)
+// =====================================================================
+void sendSensorData() {
+  float batteryVoltage = readBatteryVoltage();
+  float ledCurrent     = readLEDCurrent();
+  float panelVoltage   = readPanelVoltage();
+
+  // Send to Blynk virtual pins (updates dashboard widgets)
+  Blynk.virtualWrite(VPIN_BATTERY, batteryVoltage);
+  Blynk.virtualWrite(VPIN_CURRENT, ledCurrent);
+  Blynk.virtualWrite(VPIN_PANEL,   panelVoltage);
+
+  // Print to Serial Monitor for debugging
+  Serial.print("Battery: "); Serial.print(batteryVoltage); Serial.println("V");
+  Serial.print("Current: "); Serial.print(ledCurrent);     Serial.println("A");
+  Serial.print("Panel:   "); Serial.print(panelVoltage);   Serial.println("V");
+  Serial.print("LDR:     "); Serial.println(readLDR());
+  Serial.println("-------------------------");
+
+  // Control LED based on LDR + override
+  controlLED(batteryVoltage);
+
+  // Check all faults
+  checkFaults(batteryVoltage, ledCurrent, panelVoltage);
+}
